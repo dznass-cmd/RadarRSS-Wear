@@ -1,0 +1,118 @@
+name: Build & Release Wear OS APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+
+      - name: Run unit tests and assemble optimized perf APK
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon testDebugUnitTest assemblePerf
+
+      - name: Resolve version
+        id: meta
+        run: |
+          version="$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/' | sed 's/-wear$//')"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Stage optimized APK
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/perf/app-perf.apk "out/Radar-RSS-Wear-${{ steps.meta.outputs.version }}-perf.apk"
+
+      - name: Check release signing secrets
+        id: signing
+        env:
+          RADARRSS_KEYSTORE_BASE64: ${{ secrets.RADARRSS_KEYSTORE_BASE64 }}
+          RADARRSS_STORE_PASSWORD: ${{ secrets.RADARRSS_STORE_PASSWORD }}
+          RADARRSS_KEY_ALIAS: ${{ secrets.RADARRSS_KEY_ALIAS }}
+          RADARRSS_KEY_PASSWORD: ${{ secrets.RADARRSS_KEY_PASSWORD }}
+        run: |
+          if [ -n "$RADARRSS_KEYSTORE_BASE64" ] && [ -n "$RADARRSS_STORE_PASSWORD" ] && [ -n "$RADARRSS_KEY_ALIAS" ] && [ -n "$RADARRSS_KEY_PASSWORD" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Assemble signed release APK (when signing secrets are configured)
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          RADARRSS_KEYSTORE_BASE64: ${{ secrets.RADARRSS_KEYSTORE_BASE64 }}
+          RADARRSS_STORE_PASSWORD: ${{ secrets.RADARRSS_STORE_PASSWORD }}
+          RADARRSS_KEY_ALIAS: ${{ secrets.RADARRSS_KEY_ALIAS }}
+          RADARRSS_KEY_PASSWORD: ${{ secrets.RADARRSS_KEY_PASSWORD }}
+        run: |
+          printf '%s' "$RADARRSS_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/radarrss.keystore"
+          export RADARRSS_STORE_FILE="$RUNNER_TEMP/radarrss.keystore"
+          ./gradlew --no-daemon assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk "out/Radar-RSS-Wear-${{ steps.meta.outputs.version }}-release.apk"
+          rm -f "$RUNNER_TEMP/radarrss.keystore"
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: radar-rss-wear-${{ steps.meta.outputs.version }}
+          path: out/*.apk
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built APKs
+        uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYNOTES' > /tmp/release-notes.md
+          from pathlib import Path
+          text = Path('CHANGELOG.md').read_text(encoding='utf-8')
+          sections = text.split('## [', 1)
+          body = sections[1].split('\n', 1)[1].split('\n## [', 1)[0].strip() if len(sections) > 1 else ''
+          print(body)
+          PYNOTES
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" out/*.apk --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" out/*.apk \
+              --verify-tag \
+              --title "Radar RSS Wear $GITHUB_REF_NAME" \
+              --notes-file /tmp/release-notes.md
+          fi
